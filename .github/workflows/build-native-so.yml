@@ -1,0 +1,147 @@
+name: Build native shared libs (linux x64 + android arm64) and attach to release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x64:
+    name: Build Linux x64 .so
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build zip
+
+      # If llama.cpp is a submodule, uncomment this:
+      - name: Checkout submodules
+        run: git submodule update --init --recursive
+
+      - name: Configure (Linux)
+        run: |
+          cmake -S third_party/llama.cpp -B build-linux \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON
+
+      - name: Build (Linux)
+        run: |
+          cmake --build build-linux --config Release
+
+      - name: Collect artifacts (Linux)
+        run: |
+          mkdir -p dist/linux-x64
+          # Try to find likely output libs; adjust as needed for your repo layout
+          find build-linux -maxdepth 4 -type f -name "*.so*" -print -exec cp -v {} dist/linux-x64/ \;
+
+          if [ -z "$(ls -A dist/linux-x64 2>/dev/null)" ]; then
+            echo "No .so files found. Adjust the find/copy paths to match llama.cpp outputs."
+            exit 1
+          fi
+
+      - name: Zip (Linux)
+        run: |
+          cd dist
+          zip -r "../llamacpp-linux-x64-so.zip" "linux-x64"
+
+      - name: Upload zip as workflow artifact (Linux)
+        uses: actions/upload-artifact@v4
+        with:
+          name: llamacpp-linux-x64-so
+          path: llamacpp-linux-x64-so.zip
+
+  build-android-arm64:
+    name: Build Android arm64-v8a .so
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build zip
+
+      - name: Setup Android NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK (side-by-side)
+        run: |
+          sdkmanager --install "ndk;26.1.10909125"
+
+      - name: Configure (Android arm64-v8a)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/26.1.10909125
+        run: |
+          cmake -S third_party/llama.cpp -B build-android \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24
+
+      - name: Build (Android)
+        run: |
+          cmake --build build-android --config Release
+
+      - name: Collect artifacts (Android)
+        run: |
+          mkdir -p dist/android-arm64
+          find build-android -maxdepth 5 -type f -name "*.so" -print -exec cp -v {} dist/android-arm64/ \;
+
+          if [ -z "$(ls -A dist/android-arm64 2>/dev/null)" ]; then
+            echo "No .so files found. Adjust the find/copy paths to match llama.cpp outputs."
+            exit 1
+          fi
+
+      - name: Zip (Android)
+        run: |
+          cd dist
+          zip -r "../llamacpp-android-arm64-so.zip" "android-arm64"
+
+      - name: Upload zip as workflow artifact (Android)
+        uses: actions/upload-artifact@v4
+        with:
+          name: llamacpp-android-arm64-so
+          path: llamacpp-android-arm64-so.zip
+
+  release-assets:
+    name: Attach zips to GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-linux-x64, build-android-arm64]
+
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: List downloaded files
+        run: |
+          find artifacts -type f -maxdepth 3 -print
+
+      # Creates a release if it doesn't exist, and uploads files as assets
+      - name: Upload assets to release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/**/llamacpp-linux-x64-so.zip
+            artifacts/**/llamacpp-android-arm64-so.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
